@@ -9,8 +9,8 @@
 | 单槽装配核验 | 松开拨杆得到 `NOT_INSERTED`，按下拨杆且空盘得到 `WRONG_WEIGHT`。以手机演示时连续 8 次得到 `PASS` | 演示区间为 195～205 g，需按正式模块实测设置。相同重量的模块还需要身份识别 |
 | HX711 称重 | 按手机参考值 200 g 标定，首次取下后空盘为 0.17～0.45 g；重新放置手机测得 202.74～203.31 g | 去皮和系数保存在 ESP32 的 NVS，已实测复位后自动加载。合格区间需每次开机设置。手机参考值仅用于演示 |
 | 温度与光照 | DHT11 曾连续返回 29.0～29.5 °C。BH1750 遮挡前为 123.3～126.7 lx，遮挡后为 0.0 lx，移开后恢复至 126.7～135.0 lx | 光照通过串口输出；补光灯的自动点亮、熄灭待接入 |
-| 12 V 风扇 | 已验证独立供电起转、固件产生温控请求，以及 GPIO7 响应人工触碰产生的脉冲 | 实际测速曾为零或异常高值。蓝线对地直流读数约 4.43 V，信号峰值和线序待确认。TXS0108E 电平转换及 PWM 实物联调待验证 |
-| 联网与对话 | 固件包含 Wi-Fi 重连及 MQTT 遥测；Python 终端工具可订阅快照并随提问发给 DeepSeek | 当前记录尚未验证从实物发布、终端订阅到模型回复的完整链路 |
+| 12 V 风扇 | 通过 TXS0108E 验证了 PWM 调速和测速回读。100% 占空比实测 6,720～6,795 RPM，60% 实测 4,380～4,425 RPM | 自动模式按温度启停，串口可手动设置占空比 |
+| 联网与对话 | ESP32 已通过手机热点连上 `test.mosquitto.org:1883`，客户端已收到工位状态、重量、温度及风扇遥测 | DeepSeek 终端已提供，实物数据到模型回复的完整链路待验证 |
 
 方案中的 ESP32-P4、四个插槽、模块身份识别、视觉取件和触屏步骤指导属于后续阶段。
 
@@ -27,17 +27,43 @@ pio device monitor --port COM16 --baud 115200
 
 实测板通过 CH343 的 UART USB 接口连接，Windows 枚举为 `COM16`。请按本机枚举结果替换端口。工程入口 [src/main.cpp](src/main.cpp) 编译[匠伴主程序](JiangbanSlotTest.ino)，依赖与板型见 [platformio.ini](platformio.ini)。默认配置可离线使用传感器。
 
-## 接线与读数
+## ESP32-S3 逐引脚接线
 
-| 模块 | 集成固件接线 |
+表中 GPIO 编号对应开发板丝印上的 I/O 编号。OLED 和 BH1750 的 SDA、SCL 分别并接。
+
+| ESP32-S3 引脚 | 接到哪里 | 用途 |
+| --- | --- | --- |
+| GPIO4 | 到位开关的 NO（常开）端，开关 COM 接 GND | 按下时拉低，串口显示 `slot=1` |
+| GPIO5 | HX711 的 DOUT（或 DT） | 称重数据输入 |
+| GPIO6 | HX711 的 SCK（或 CLK） | 称重时钟输出 |
+| GPIO7 | TXS0108E 的 A5 | 读取从 B5 传入的风扇测速脉冲 |
+| GPIO8 | OLED SDA、BH1750 SDA | I²C 数据 |
+| GPIO9 | OLED SCL、BH1750 SCL | I²C 时钟 |
+| GPIO10 | TXS0108E 的 A6 | PWM 由 A6 经 B6 送到风扇 |
+| GPIO11 | DHT11 的 DATA（或 OUT） | 温度数据输入 |
+| 3V3 | HX711、OLED、BH1750、DHT11 的 VCC 可接同一条 3.3 V 供电轨 | 传感器供电及 3.3 V 逻辑 |
+| GND | 各模块 GND、开关 COM、TXS0108E GND、风扇电源负极 | 所有模块共地 |
+
+称重传感器的四根线按传感器标注接入 HX711。激励正负接 `E+`、`E-`，信号正负接 `A+`、`A-`。按型号核对线色。BH1750 模块若引出 ADDR，低电平对应 `0x23`，高电平对应 `0x5C`，固件会尝试这两个地址。OLED 支持 `0x3C` 和 `0x3D`。
+
+### 12 V 风扇与 TXS0108E
+
+以下线色按本台实测的 Delta AFB0412VHA（12 V、0.12 A）填写。
+
+| 引脚或导线 | 接到哪里 |
 | --- | --- |
-| 到位开关 | 常开触点跨接 GPIO4 和 GND，按下为 `slot=1` |
-| HX711 | DOUT → GPIO5，SCK → GPIO6，数字信号使用 3.3 V 电平 |
-| OLED 与 BH1750 | 共用 I²C，SDA → GPIO8，SCL → GPIO9。OLED 地址为 0x3C 或 0x3D，BH1750 支持 0x23 或 0x5C |
-| DHT11 | DATA → GPIO11 |
-| 风扇 | GPIO7 为测速输入，固件按每转两个脉冲换算。GPIO10 为 PWM 控制，现有固件按外部 N 沟道 MOSFET 反相驱动设计 |
+| 风扇红线 | 独立电源的 +12 V |
+| 风扇黑线 | 12 V 电源负极，接系统公共 GND |
+| 风扇黄线 | TXS0108E B5，经过 A5 到 GPIO7 |
+| 风扇蓝线 | TXS0108E B6，由 GPIO10 经 A6 驱动 |
+| TXS0108E VA | 电源模块的 3.3 V |
+| TXS0108E VB | 电源模块的 5 V |
+| TXS0108E OE | 与 VA 同一条 3.3 V 电源轨 |
+| TXS0108E GND | 系统公共 GND |
 
-风扇使用独立 12 V 供电，与 ESP32 共地。**12 V 仅接风扇供电端。** 本机风扇的蓝线须先确认测速输出规格并适配到 3.3 V 逻辑，再接 GPIO7。温度达到 28.0 °C 时固件请求开启风扇，降到 27.3 °C 时请求关闭。串口的 `request` 是控制请求，`rpm` 来自独立测速输入。
+**12 V 只接风扇电源。** GPIO7 和 GPIO10 接电平转换板的 A 侧。PWM 为 25 kHz、非反相输出。转速由 GPIO7 的脉冲计算，当前按每转 2 个脉冲换算。OLED、BH1750 等模块的供电请按上表连接到 3.3 V。
+
+自动模式下，温度达到 28.0 °C 时请求 100% 占空比，降到 27.3 °C 时请求 0%，两次自动启停至少间隔 5 秒。温度无效时请求 100%。在串口发送 `fan 60` 可手动设为 60%，发送 `fan auto` 恢复自动模式，发送 `tachdiag` 检查 GPIO7 的脉冲。串口的 `duty_pct` 是 PWM 占空比，`rpm` 是实测转速。
 
 ## 复现一次单槽核验
 
@@ -47,9 +73,41 @@ pio device monitor --port COM16 --baud 115200
 
 `SETTLING` 表示正在等待采样稳定，`NEED_SETUP` 提示检查标定与重量区间，`HX711_ERROR` 提示先检查称重板和接线。
 
-## MQTT 与 DeepSeek 终端
+## Wi-Fi 热点配置
 
-将 [secrets.example.h](secrets.example.h) 复制为同目录的 `secrets.h`，填写自己的 Wi-Fi 与 MQTT 配置后重新编译、烧录。Git 忽略本地 `secrets.h`。固件约每两秒向 `jiangban/bench01/telemetry` 发布工位、槽位、重量、核验状态、温度和风扇信息。BH1750 的 `[LIGHT] lux=…` 目前只在串口输出。
+开启手机的 2.4 GHz 热点。在仓库根目录把 [secrets.example.h](secrets.example.h) 复制为 `secrets.h`。使用 Windows PowerShell 时可执行：
+
+```powershell
+Copy-Item secrets.example.h secrets.h
+```
+
+用编辑器打开 `secrets.h`，把下列示例的引号内内容替换为手机设置中显示的热点名称和密码。名称区分大小写，空格也要一致。
+
+```cpp
+constexpr char WIFI_SSID[] = "你的热点名称";
+constexpr char WIFI_PASSWORD[] = "你的热点密码";
+```
+
+再用上面的 PlatformIO 命令重新编译、烧录。串口出现 `[WiFi] IP ...` 时，表示 ESP32 已接入热点并获取 IP。Git 忽略 `secrets.h`，实际热点密码保存在本机。保持模板的 Wi-Fi 名称为空时，可离线运行传感器和装配核验。
+
+## MQTT 固件与 MQTTX 设置
+
+配置模板已预填本台验证过的公开测试服务器。若改用其他服务器，在本地 `secrets.h` 修改 `MQTT_HOST`、`MQTT_PORT`、`MQTT_USER` 和 `MQTT_PASSWORD`，让固件和客户端使用同一服务器。
+
+| 字段 | MQTTX 填写值 |
+| --- | --- |
+| 服务器地址 | 左侧选择 `mqtt://`，右侧输入 `test.mosquitto.org` |
+| 端口 | `1883` |
+| 用户名、密码 | 留空 |
+| SSL/TLS | 关闭 |
+| MQTT 版本 | `3.1.1` |
+| Client ID | 使用 MQTTX 自动生成的 ID |
+| 订阅主题 | `jiangban/bench01/telemetry` |
+| QoS | `0` |
+
+连接后点「新建订阅」，填入表中主题。串口显示 `[MQTT] connected state=0` 后，MQTTX 约每两秒会收到一条 JSON，包含设备编号、工位、插入状态、净重、装配判定、温度、风扇启停请求及实测转速。BH1750 的 `[LIGHT] lux=…` 当前通过串口输出。该 MQTT 服务器为公开测试服务，请仅发送演示数据。
+
+## DeepSeek 终端
 
 ```sh
 python -m pip install "paho-mqtt>=2,<3"

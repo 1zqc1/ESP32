@@ -7,6 +7,9 @@
 #include <Wire.h>
 #include <esp_arduino_version.h>
 #include <math.h>
+#if __has_include(<driver/pulse_cnt.h>)
+#include <driver/pulse_cnt.h>
+#endif
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -59,10 +62,12 @@ size_t commandLength = 0;
 bool commandTooLong = false;
 
 DHT tempSensor(DHT_PIN, DHT11);
-portMUX_TYPE tachLock = portMUX_INITIALIZER_UNLOCKED;
-volatile uint32_t tachPulses = 0;
+uint32_t lastTachCount = 0;
+bool tachReady = false;
 float temperatureC = NAN;
 bool fanRequestedOn = true;
+uint8_t fanDutyPercent = 100;
+int manualFanPercent = -1;
 bool fanPwmReady = false;
 uint32_t lastTemperatureAt = 0;
 uint32_t fanChangedAt = 0;
@@ -77,20 +82,64 @@ struct Telemetry {
 QueueHandle_t telemetryQueue = nullptr;
 uint32_t lastTelemetryAt = 0;
 
+#if __has_include(<driver/pulse_cnt.h>)
+pcnt_unit_handle_t tachUnit = nullptr;
+
+bool startTach() {
+  pcnt_unit_config_t unit{};
+  unit.low_limit = -30000;
+  unit.high_limit = 30000;
+  unit.flags.accum_count = 1;
+  pcnt_chan_config_t input{};
+  input.edge_gpio_num = FAN_TACH_PIN;
+  input.level_gpio_num = -1;
+  pcnt_channel_handle_t channel = nullptr;
+  pcnt_glitch_filter_config_t filter{};
+  filter.max_glitch_ns = 5000;
+  return pcnt_new_unit(&unit, &tachUnit) == ESP_OK &&
+         pcnt_new_channel(tachUnit, &input, &channel) == ESP_OK &&
+         pcnt_channel_set_edge_action(channel, PCNT_CHANNEL_EDGE_ACTION_HOLD,
+                                      PCNT_CHANNEL_EDGE_ACTION_INCREASE) == ESP_OK &&
+         pcnt_unit_set_glitch_filter(tachUnit, &filter) == ESP_OK &&
+         pcnt_unit_add_watch_point(tachUnit, unit.high_limit) == ESP_OK &&
+         pcnt_unit_enable(tachUnit) == ESP_OK &&
+         pcnt_unit_clear_count(tachUnit) == ESP_OK && pcnt_unit_start(tachUnit) == ESP_OK;
+}
+
+uint32_t tachCount() {
+  int count = 0;
+  if (tachReady) pcnt_unit_get_count(tachUnit, &count);
+  return static_cast<uint32_t>(count);
+}
+#else
+portMUX_TYPE tachLock = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t tachPulses = 0;
 void IRAM_ATTR countTachPulse() {
   portENTER_CRITICAL_ISR(&tachLock);
   ++tachPulses;
   portEXIT_CRITICAL_ISR(&tachLock);
 }
 
-void setFanRequest(bool on, uint32_t now) {
-  fanRequestedOn = on;
-  fanChangedAt = now;
-  if (!fanPwmReady) {
-    return;
-  }
-  // The external N-MOSFET inverts the signal at the fan PWM input.
-  const uint32_t duty = on ? 0 : 255;
+bool startTach() {
+  attachInterrupt(digitalPinToInterrupt(FAN_TACH_PIN), countTachPulse, FALLING);
+  return true;
+}
+
+uint32_t tachCount() {
+  portENTER_CRITICAL(&tachLock);
+  const uint32_t count = tachPulses;
+  portEXIT_CRITICAL(&tachLock);
+  return count;
+}
+#endif
+
+void setFanDuty(uint8_t percent, uint32_t now) {
+  if (fanRequestedOn != (percent > 0)) fanChangedAt = now;
+  fanRequestedOn = percent > 0;
+  fanDutyPercent = percent;
+  if (!fanPwmReady) return;
+  // TXS0108E channel A6 -> B6 is non-inverting.
+  const uint32_t duty = (percent * 255u + 50u) / 100u;
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcWrite(FAN_PWM_PIN, duty);
 #else
@@ -98,15 +147,26 @@ void setFanRequest(bool on, uint32_t now) {
 #endif
 }
 
+void applyFanControl(uint32_t now) {
+  if (!isfinite(temperatureC)) {
+    setFanDuty(100, now);
+  } else if (manualFanPercent >= 0) {
+    setFanDuty(manualFanPercent, now);
+  } else if (now - fanChangedAt >= FAN_MIN_STATE_MS) {
+    if (temperatureC >= FAN_ON_C) setFanDuty(100, now);
+    else if (temperatureC <= FAN_OFF_C) setFanDuty(0, now);
+    else setFanDuty(fanRequestedOn ? 100 : 0, now);
+  }
+}
+
 void updateFan(uint32_t now) {
   const uint32_t elapsed = now - lastTachAt;
   if (elapsed >= 2000) {
-    portENTER_CRITICAL(&tachLock);
-    const uint32_t pulses = tachPulses;
-    tachPulses = 0;
-    portEXIT_CRITICAL(&tachLock);
+    const uint32_t count = tachCount();
+    const uint32_t pulses = count - lastTachCount;
+    lastTachCount = count;
     fanRpm = (static_cast<uint64_t>(pulses) * 60000) / (elapsed * FAN_PULSES_PER_REV);
-    haveRpm = true;
+    haveRpm = tachReady;
     lastTachAt = now;
   }
   if (now - lastTemperatureAt < 3000) {
@@ -114,19 +174,7 @@ void updateFan(uint32_t now) {
   }
   lastTemperatureAt = now;
   temperatureC = tempSensor.readTemperature();
-  if (!isfinite(temperatureC)) {
-    if (!fanRequestedOn) {
-      setFanRequest(true, now);
-    }
-    return;
-  }
-  if (now - fanChangedAt >= FAN_MIN_STATE_MS) {
-    if (!fanRequestedOn && temperatureC >= FAN_ON_C) {
-      setFanRequest(true, now);
-    } else if (fanRequestedOn && temperatureC <= FAN_OFF_C) {
-      setFanRequest(false, now);
-    }
-  }
+  applyFanControl(now);
 }
 
 void networkTask(void *) {
@@ -336,15 +384,55 @@ void loadScaleCalibration() {
   Serial.printf("Loaded calibration: zero=%.3f counts/g=%.3f\n", zero, countsPerGram);
 }
 
+void diagnoseTach() {
+  unsigned highSamples = 0;
+  unsigned samples = 0;
+  unsigned falling = 0;
+  bool previous = digitalRead(FAN_TACH_PIN);
+  const uint32_t initialPulses = tachCount();
+  const uint32_t start = micros();
+  while (micros() - start < 250000) {
+    const bool high = digitalRead(FAN_TACH_PIN);
+    highSamples += high;
+    ++samples;
+    if (previous && !high) ++falling;
+    previous = high;
+    delayMicroseconds(10);
+  }
+  const uint32_t elapsed = micros() - start;
+  const uint32_t counted = tachCount() - initialPulses;
+  Serial.printf("[TACH_DIAG] pin=%u us=%lu high=%u low=%u falling=%u counted=%lu ready=%d\n",
+                FAN_TACH_PIN, static_cast<unsigned long>(elapsed), highSamples,
+                samples - highSamples, falling, static_cast<unsigned long>(counted), tachReady);
+}
+
 void printHelp() {
-  Serial.println("Commands: tare | cal <grams> | restore <zero> <counts/g> | range <min_g> <max_g> | help");
+  Serial.println("Commands: tare | cal <grams> | restore <zero> <counts/g> | range <min_g> <max_g> | fan <0..100|auto> | tachdiag | help");
 }
 
 void runCommand(const char *line) {
   float first = 0;
   float second = 0;
   char extra;
-  if (strcmp(line, "tare") == 0) {
+  if (strncmp(line, "fan ", 4) == 0) {
+    const char *arg = line + 4;
+    if (!fanPwmReady) {
+      Serial.println("ERR fan: PWM unavailable");
+      return;
+    }
+    if (strcmp(arg, "auto") == 0) {
+      manualFanPercent = -1;
+    } else if (*arg && strlen(arg) <= 3 && strspn(arg, "0123456789") == strlen(arg) && atoi(arg) <= 100) {
+      manualFanPercent = atoi(arg);
+    } else {
+      Serial.println("ERR fan: expected 0..100 or auto");
+      return;
+    }
+    applyFanControl(millis());
+    Serial.printf("OK fan: mode=%s duty=%u%%\n", manualFanPercent < 0 ? "auto" : "manual", fanDutyPercent);
+  } else if (strcmp(line, "tachdiag") == 0) {
+    diagnoseTach();
+  } else if (strcmp(line, "tare") == 0) {
     if (inserted || !samplesReady()) {
       Serial.println("ERR tare: empty the slot and wait for raw readings");
       return;
@@ -426,9 +514,9 @@ void report() {
     Serial.print("weight=-- ");
   }
   Serial.println(status);
-  Serial.printf("[FAN] temp=%.1f valid=%d request=%d rpm=%lu pwm_ready=%d\n",
+  Serial.printf("[FAN] temp=%.1f valid=%d request=%d rpm=%lu pwm_ready=%d duty_pct=%u mode=%s\n",
                 temperatureC, isfinite(temperatureC), fanRequestedOn,
-                static_cast<unsigned long>(fanRpm), fanPwmReady);
+                static_cast<unsigned long>(fanRpm), fanPwmReady, fanDutyPercent, manualFanPercent < 0 ? "auto" : "manual");
   queueTelemetry(hasGrams, grams, status);
 
   if (hasOled) {
@@ -493,9 +581,10 @@ void setup() {
   inserted = switchReading;
   tempSensor.begin();
   pinMode(FAN_TACH_PIN, INPUT);
-  attachInterrupt(digitalPinToInterrupt(FAN_TACH_PIN), countTachPulse, FALLING);
+  tachReady = startTach();
+  if (!tachReady) Serial.println("ERR tach: counter setup failed");
   pinMode(FAN_PWM_PIN, OUTPUT);
-  digitalWrite(FAN_PWM_PIN, LOW);
+  digitalWrite(FAN_PWM_PIN, HIGH);
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   fanPwmReady = ledcAttach(FAN_PWM_PIN, 25000, 8);
 #else
@@ -506,7 +595,8 @@ void setup() {
 #endif
   lastTachAt = millis();
   lastTemperatureAt = lastTachAt;
-  setFanRequest(true, lastTachAt);
+  fanChangedAt = lastTachAt;
+  setFanDuty(100, lastTachAt);
   if (WIFI_SSID[0] && MQTT_HOST[0]) {
     telemetryQueue = xQueueCreate(1, sizeof(Telemetry));
     if (telemetryQueue &&
