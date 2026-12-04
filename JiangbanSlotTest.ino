@@ -1,0 +1,539 @@
+#include <Arduino.h>
+#include <DHT.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
+#include <U8x8lib.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <esp_arduino_version.h>
+#include <math.h>
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.example.h"
+#endif
+
+constexpr uint8_t SWITCH_PIN = 4;
+constexpr uint8_t HX_DATA_PIN = 5;
+constexpr uint8_t HX_CLOCK_PIN = 6;
+constexpr uint8_t OLED_SDA = 8;
+constexpr uint8_t OLED_SCL = 9;
+constexpr uint8_t DHT_PIN = 11;
+constexpr uint8_t FAN_TACH_PIN = 7;
+constexpr uint8_t FAN_PWM_PIN = 10;
+constexpr uint8_t FAN_PWM_CHANNEL = 0;
+constexpr uint8_t FAN_PULSES_PER_REV = 2;
+constexpr float FAN_ON_C = 28.0f;
+constexpr float FAN_OFF_C = 27.3f;
+constexpr uint32_t FAN_MIN_STATE_MS = 5000;
+constexpr char MQTT_TOPIC[] = "jiangban/bench01/telemetry";
+constexpr uint8_t SAMPLE_COUNT = 8;
+constexpr uint32_t SETTLE_MS = 400;
+constexpr uint32_t SAMPLE_TIMEOUT_MS = 1500;
+
+U8X8_SSD1306_128X64_NONAME_HW_I2C oled(U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
+portMUX_TYPE hxClockLock = portMUX_INITIALIZER_UNLOCKED;
+bool hasOled = false;
+bool switchReading = false;
+bool inserted = false;
+uint32_t switchChangedAt = 0;
+uint32_t settleSince = 0;
+uint32_t lastSampleAt = 0;
+uint32_t lastReportAt = 0;
+bool hxFault = false;
+
+int32_t samples[SAMPLE_COUNT] = {};
+uint8_t sampleIndex = 0;
+uint8_t sampleCount = 0;
+int64_t sampleSum = 0;
+double zero = 0;
+double countsPerGram = 0;
+bool tared = false;
+bool rangeSet = false;
+float minGrams = 0;
+float maxGrams = 0;
+
+char command[48];
+size_t commandLength = 0;
+bool commandTooLong = false;
+
+DHT tempSensor(DHT_PIN, DHT11);
+portMUX_TYPE tachLock = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t tachPulses = 0;
+float temperatureC = NAN;
+bool fanRequestedOn = true;
+bool fanPwmReady = false;
+uint32_t lastTemperatureAt = 0;
+uint32_t fanChangedAt = 0;
+uint32_t lastTachAt = 0;
+uint32_t fanRpm = 0;
+bool haveRpm = false;
+
+struct Telemetry {
+  char json[384];
+};
+
+QueueHandle_t telemetryQueue = nullptr;
+uint32_t lastTelemetryAt = 0;
+
+void IRAM_ATTR countTachPulse() {
+  portENTER_CRITICAL_ISR(&tachLock);
+  ++tachPulses;
+  portEXIT_CRITICAL_ISR(&tachLock);
+}
+
+void setFanRequest(bool on, uint32_t now) {
+  fanRequestedOn = on;
+  fanChangedAt = now;
+  if (!fanPwmReady) {
+    return;
+  }
+  // The external N-MOSFET inverts the signal at the fan PWM input.
+  const uint32_t duty = on ? 0 : 255;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(FAN_PWM_PIN, duty);
+#else
+  ledcWrite(FAN_PWM_CHANNEL, duty);
+#endif
+}
+
+void updateFan(uint32_t now) {
+  const uint32_t elapsed = now - lastTachAt;
+  if (elapsed >= 2000) {
+    portENTER_CRITICAL(&tachLock);
+    const uint32_t pulses = tachPulses;
+    tachPulses = 0;
+    portEXIT_CRITICAL(&tachLock);
+    fanRpm = (static_cast<uint64_t>(pulses) * 60000) / (elapsed * FAN_PULSES_PER_REV);
+    haveRpm = true;
+    lastTachAt = now;
+  }
+  if (now - lastTemperatureAt < 3000) {
+    return;
+  }
+  lastTemperatureAt = now;
+  temperatureC = tempSensor.readTemperature();
+  if (!isfinite(temperatureC)) {
+    if (!fanRequestedOn) {
+      setFanRequest(true, now);
+    }
+    return;
+  }
+  if (now - fanChangedAt >= FAN_MIN_STATE_MS) {
+    if (!fanRequestedOn && temperatureC >= FAN_ON_C) {
+      setFanRequest(true, now);
+    } else if (fanRequestedOn && temperatureC <= FAN_OFF_C) {
+      setFanRequest(false, now);
+    }
+  }
+}
+
+void networkTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFiClient transport;
+  PubSubClient mqtt(transport);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);
+  mqtt.setSocketTimeout(2);
+  char clientId[32];
+  snprintf(clientId, sizeof(clientId), "jiangban-%012llx",
+           static_cast<unsigned long long>(ESP.getEfuseMac() & 0xffffffffffffULL));
+  uint32_t mqttAttemptAt = millis() - 5000;
+  bool wifiWasConnected = false;
+  Telemetry packet;
+  while (true) {
+    const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+    if (wifiConnected && !wifiWasConnected) {
+      Serial.printf("[WiFi] IP %s\n", WiFi.localIP().toString().c_str());
+    }
+    wifiWasConnected = wifiConnected;
+    if (!wifiConnected) {
+      if (transport.connected()) {
+        transport.stop();
+      }
+    } else if (!mqtt.connected()) {
+      const uint32_t now = millis();
+      if (now - mqttAttemptAt >= 5000) {
+        mqttAttemptAt = now;
+        const bool connected = MQTT_USER[0]
+            ? mqtt.connect(clientId, MQTT_USER, MQTT_PASSWORD)
+            : mqtt.connect(clientId);
+        Serial.printf("[MQTT] %s state=%d\n", connected ? "connected" : "retry", mqtt.state());
+      }
+    } else {
+      mqtt.loop();
+      if (xQueueReceive(telemetryQueue, &packet, 0) == pdTRUE) {
+        if (!mqtt.publish(MQTT_TOPIC, packet.json)) {
+          Serial.println("[MQTT] publish failed");
+          transport.stop();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+void queueTelemetry(bool hasGrams, double grams, const char *status) {
+  const uint32_t now = millis();
+  if (telemetryQueue == nullptr || now - lastTelemetryAt < 2000) {
+    return;
+  }
+  lastTelemetryAt = now;
+  char weight[32] = "null";
+  char temp[24] = "null";
+  char rpm[16] = "null";
+  const bool tempValid = isfinite(temperatureC);
+  if (hasGrams && isfinite(grams)) {
+    snprintf(weight, sizeof(weight), "%.2f", grams);
+  }
+  if (tempValid) {
+    snprintf(temp, sizeof(temp), "%.1f", temperatureC);
+  }
+  if (haveRpm) {
+    snprintf(rpm, sizeof(rpm), "%lu", static_cast<unsigned long>(fanRpm));
+  }
+  Telemetry packet;
+  const int length = snprintf(
+      packet.json, sizeof(packet.json),
+      "{\n"
+      "  \"device_id\": \"bench01\",\n"
+      "  \"slot_id\": 1,\n"
+      "  \"inserted\": %s,\n"
+      "  \"weight_g\": %s,\n"
+      "  \"status\": \"%s\",\n"
+      "  \"temperature_c\": %s,\n"
+      "  \"temperature_valid\": %s,\n"
+      "  \"fan_requested_on\": %s,\n"
+      "  \"fan_rpm\": %s,\n"
+      "  \"fan_pwm_ready\": %s,\n"
+      "  \"uptime_ms\": %lu\n"
+      "}",
+      inserted ? "true" : "false", weight, status, temp, tempValid ? "true" : "false",
+      fanRequestedOn ? "true" : "false", rpm, fanPwmReady ? "true" : "false",
+      static_cast<unsigned long>(now));
+  if (length > 0 && static_cast<size_t>(length) < sizeof(packet.json)) {
+    xQueueOverwrite(telemetryQueue, &packet);
+  }
+}
+
+void clearSamples() {
+  sampleIndex = 0;
+  sampleCount = 0;
+  sampleSum = 0;
+}
+
+bool samplesReady() {
+  return !hxFault && sampleCount == SAMPLE_COUNT;
+}
+
+double averageRaw() {
+  return static_cast<double>(sampleSum) / SAMPLE_COUNT;
+}
+
+void updateSwitch(uint32_t now) {
+  const bool pressed = digitalRead(SWITCH_PIN) == LOW;
+  if (pressed != switchReading) {
+    switchReading = pressed;
+    switchChangedAt = now;
+  }
+  if (inserted != switchReading && now - switchChangedAt >= 30) {
+    inserted = switchReading;
+    settleSince = now;
+    clearSamples();
+  }
+}
+
+int32_t readHx711() {
+  uint32_t bits = 0;
+  // Prevent interruption while SCK is high, which could power down the HX711.
+  portENTER_CRITICAL(&hxClockLock);
+  for (int i = 0; i < 24; ++i) {
+    digitalWrite(HX_CLOCK_PIN, HIGH);
+    delayMicroseconds(1);
+    bits = (bits << 1) | digitalRead(HX_DATA_PIN);
+    digitalWrite(HX_CLOCK_PIN, LOW);
+    delayMicroseconds(1);
+  }
+  // Pulse 25 selects channel A, gain 128 for the next conversion.
+  digitalWrite(HX_CLOCK_PIN, HIGH);
+  delayMicroseconds(1);
+  digitalWrite(HX_CLOCK_PIN, LOW);
+  portEXIT_CRITICAL(&hxClockLock);
+  const int32_t value = static_cast<int32_t>(bits);
+  return bits & 0x800000 ? value - 0x1000000 : value;
+}
+
+void updateScale(uint32_t now) {
+  if (digitalRead(HX_DATA_PIN) != LOW) {
+    if (now - lastSampleAt >= SAMPLE_TIMEOUT_MS) {
+      hxFault = true;
+      clearSamples();
+    }
+    return;
+  }
+  delayMicroseconds(1);
+  const int32_t value = readHx711();
+  lastSampleAt = now;
+  hxFault = value == -8388608 || value == 8388607;
+  if (hxFault) {
+    clearSamples();
+    return;
+  }
+  if (now - settleSince < SETTLE_MS) {
+    return;
+  }
+  if (sampleCount == SAMPLE_COUNT) {
+    sampleSum -= samples[sampleIndex];
+  } else {
+    ++sampleCount;
+  }
+  samples[sampleIndex] = value;
+  sampleSum += value;
+  sampleIndex = (sampleIndex + 1) % SAMPLE_COUNT;
+}
+
+struct ScaleCalibration {
+  double offset;
+  double factor;  // Zero until calibrated with a reference weight.
+};
+
+Preferences scaleStore;
+bool scaleStoreReady = false;
+
+void applyScaleCalibration(const ScaleCalibration &value) {
+  zero = value.offset;
+  countsPerGram = value.factor;
+  tared = true;
+}
+
+bool saveScaleCalibration(const ScaleCalibration &value) {
+  if (!scaleStoreReady || scaleStore.putBytes("scale-v1", &value, sizeof(value)) != sizeof(value)) {
+    Serial.println("ERR calibration: storage write failed");
+    return false;
+  }
+  applyScaleCalibration(value);
+  return true;
+}
+
+void loadScaleCalibration() {
+  scaleStoreReady = scaleStore.begin("jiangban", false);
+  if (!scaleStoreReady) {
+    Serial.println("ERR calibration: storage unavailable");
+    return;
+  }
+  if (!scaleStore.isKey("scale-v1")) return;
+  ScaleCalibration value{};
+  if (scaleStore.getBytesLength("scale-v1") != sizeof(value) ||
+      scaleStore.getBytes("scale-v1", &value, sizeof(value)) != sizeof(value) ||
+      !isfinite(value.offset) || fabs(value.offset) > 8388608 || !isfinite(value.factor)) {
+    Serial.println("ERR calibration: invalid saved data");
+    return;
+  }
+  applyScaleCalibration(value);
+  Serial.printf("Loaded calibration: zero=%.3f counts/g=%.3f\n", zero, countsPerGram);
+}
+
+void printHelp() {
+  Serial.println("Commands: tare | cal <grams> | restore <zero> <counts/g> | range <min_g> <max_g> | help");
+}
+
+void runCommand(const char *line) {
+  float first = 0;
+  float second = 0;
+  char extra;
+  if (strcmp(line, "tare") == 0) {
+    if (inserted || !samplesReady()) {
+      Serial.println("ERR tare: empty the slot and wait for raw readings");
+      return;
+    }
+    if (!saveScaleCalibration({averageRaw(), countsPerGram})) return;
+    Serial.println("OK tare");
+  } else if (sscanf(line, "cal %f %c", &first, &extra) == 1 && isfinite(first) && first > 0) {
+    if (!tared || !samplesReady()) {
+      Serial.println("ERR cal: tare first and wait for a stable reference load");
+      return;
+    }
+    const double delta = averageRaw() - zero;
+    if (fabs(delta) < 100) {
+      Serial.println("ERR cal: load change too small; check the reference and wiring");
+      return;
+    }
+    if (!saveScaleCalibration({zero, delta / first})) return;
+    Serial.printf("OK cal: %.3f counts/g\n", countsPerGram);
+  } else if (sscanf(line, "restore %f %f %c", &first, &second, &extra) == 2 &&
+             isfinite(first) && fabs(first) <= 8388608 && isfinite(second) && second != 0) {
+    if (saveScaleCalibration({first, second})) Serial.println("OK restore");
+  } else if (sscanf(line, "range %f %f %c", &first, &second, &extra) == 2 &&
+             isfinite(first) && isfinite(second) && first >= 0 && second > first) {
+    minGrams = first;
+    maxGrams = second;
+    rangeSet = true;
+    Serial.printf("OK range: %.2f to %.2f g\n", minGrams, maxGrams);
+  } else {
+    printHelp();
+  }
+}
+
+void readCommands() {
+  while (Serial.available()) {
+    const int input = Serial.read();
+    if (input == '\r' || input == '\n') {
+      if (commandTooLong) {
+        Serial.println("ERR command too long");
+      } else if (commandLength > 0) {
+        command[commandLength] = '\0';
+        runCommand(command);
+      }
+      commandLength = 0;
+      commandTooLong = false;
+    } else if (commandLength < sizeof(command) - 1) {
+      command[commandLength++] = static_cast<char>(input);
+    } else {
+      commandTooLong = true;
+    }
+  }
+}
+
+void report() {
+  const bool ready = samplesReady();
+  const bool hasGrams = ready && tared && countsPerGram != 0;
+  const double grams = hasGrams ? (averageRaw() - zero) / countsPerGram : 0;
+  const char *status;
+  if (hxFault) {
+    status = "HX711_ERROR";
+  } else if (!inserted) {
+    status = "NOT_INSERTED";
+  } else if (!ready) {
+    status = "SETTLING";
+  } else if (!hasGrams || !rangeSet) {
+    status = "NEED_SETUP";
+  } else {
+    status = grams >= minGrams && grams <= maxGrams ? "PASS" : "WRONG_WEIGHT";
+  }
+
+  Serial.printf("slot=%u ", inserted ? 1u : 0u);
+  if (ready) {
+    Serial.printf("raw=%.0f ", averageRaw());
+  } else {
+    Serial.print("raw=-- ");
+  }
+  if (hasGrams) {
+    Serial.printf("weight=%.2f g ", grams);
+  } else {
+    Serial.print("weight=-- ");
+  }
+  Serial.println(status);
+  Serial.printf("[FAN] temp=%.1f valid=%d request=%d rpm=%lu pwm_ready=%d\n",
+                temperatureC, isfinite(temperatureC), fanRequestedOn,
+                static_cast<unsigned long>(fanRpm), fanPwmReady);
+  queueTelemetry(hasGrams, grams, status);
+
+  if (hasOled) {
+    char line[17];
+    snprintf(line, sizeof(line), "%-16s", status);
+    oled.drawString(0, 2, line);
+    if (hasGrams) {
+      snprintf(line, sizeof(line), "%10.1f g    ", grams);
+    } else {
+      snprintf(line, sizeof(line), "%-16s", "Weight: --");
+    }
+    oled.drawString(0, 4, line);
+  }
+}
+
+// Called every 500 ms, giving the BH1750 its full first conversion interval.
+void reportLight() {
+  static uint8_t sensorAddress = 0;
+  if (sensorAddress == 0) {
+    for (uint8_t address : {0x23, 0x5C}) {
+      Wire.beginTransmission(address);
+      Wire.write(0x10);  // Continuous high-resolution measurement.
+      if (Wire.endTransmission() == 0) {
+        sensorAddress = address;
+        return;
+      }
+    }
+  } else if (Wire.requestFrom(sensorAddress, static_cast<uint8_t>(2)) == 2) {
+    const uint16_t high = Wire.read();
+    const uint16_t raw = (high << 8) | Wire.read();
+    Serial.printf("[LIGHT] lux=%.1f valid=1\n", raw / 1.2);
+    return;
+  }
+  sensorAddress = 0;
+  Serial.println("[LIGHT] lux=-- valid=0");
+}
+
+void setup() {
+  Serial.begin(115200);
+  loadScaleCalibration();
+  pinMode(SWITCH_PIN, INPUT_PULLUP);
+  pinMode(HX_DATA_PIN, INPUT_PULLUP);
+  pinMode(HX_CLOCK_PIN, OUTPUT);
+  digitalWrite(HX_CLOCK_PIN, LOW);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  for (uint8_t address : {0x3C, 0x3D}) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) {
+      oled.setI2CAddress(address << 1);
+      oled.begin();
+      oled.setFont(u8x8_font_chroma48medium8_r);
+      oled.drawString(0, 0, "Jiangban");
+      hasOled = true;
+      break;
+    }
+  }
+
+  settleSince = millis();
+  lastSampleAt = settleSince;
+  switchReading = digitalRead(SWITCH_PIN) == LOW;
+  inserted = switchReading;
+  tempSensor.begin();
+  pinMode(FAN_TACH_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(FAN_TACH_PIN), countTachPulse, FALLING);
+  pinMode(FAN_PWM_PIN, OUTPUT);
+  digitalWrite(FAN_PWM_PIN, LOW);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  fanPwmReady = ledcAttach(FAN_PWM_PIN, 25000, 8);
+#else
+  fanPwmReady = ledcSetup(FAN_PWM_CHANNEL, 25000, 8) > 0;
+  if (fanPwmReady) {
+    ledcAttachPin(FAN_PWM_PIN, FAN_PWM_CHANNEL);
+  }
+#endif
+  lastTachAt = millis();
+  lastTemperatureAt = lastTachAt;
+  setFanRequest(true, lastTachAt);
+  if (WIFI_SSID[0] && MQTT_HOST[0]) {
+    telemetryQueue = xQueueCreate(1, sizeof(Telemetry));
+    if (telemetryQueue &&
+        xTaskCreate(networkTask, "jiangban-mqtt", 6144, nullptr, 1, nullptr) != pdPASS) {
+      vQueueDelete(telemetryQueue);
+      telemetryQueue = nullptr;
+    }
+    if (!telemetryQueue) {
+      Serial.println("[MQTT] task startup failed");
+    }
+  } else {
+    Serial.println("[MQTT] fill WIFI_SSID and MQTT_HOST in the sketch");
+  }
+  Serial.println("Jiangban: slot switch + HX711");
+  printHelp();
+}
+
+void loop() {
+  const uint32_t now = millis();
+  updateSwitch(now);
+  updateScale(now);
+  updateFan(now);
+  readCommands();
+  if (now - lastReportAt >= 500) {
+    lastReportAt = now;
+    report();
+    reportLight();
+  }
+  delay(1);
+}
