@@ -5,6 +5,7 @@
 #include <U8x8lib.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include "VoiceFanProtocol.h"
 #include <esp_arduino_version.h>
 #include <math.h>
 #if __has_include(<driver/pulse_cnt.h>)
@@ -26,6 +27,9 @@ constexpr uint8_t DHT_PIN = 11;
 constexpr uint8_t FAN_TACH_PIN = 7;
 constexpr uint8_t FAN_PWM_PIN = 10;
 constexpr uint8_t FAN_PWM_CHANNEL = 0;
+constexpr uint8_t VOICE_RX_PIN = 18;
+constexpr uint8_t VOICE_TX_PIN = 17;
+constexpr uint32_t VOICE_BAUD = 115200;
 constexpr uint8_t FAN_PULSES_PER_REV = 2;
 constexpr float FAN_ON_C = 28.0f;
 constexpr float FAN_OFF_C = 27.3f;
@@ -406,6 +410,61 @@ void diagnoseTach() {
                 samples - highSamples, falling, static_cast<unsigned long>(counted), tachReady);
 }
 
+void readVoiceCommands() {
+  static voice_fan::Decoder decoder;
+  using voice_fan::Command;
+  using voice_fan::Reply;
+
+  for (unsigned i = 0; i < 32 && Serial1.available(); ++i) {
+    const int byte = Serial1.read();
+    if (byte < 0) break;
+    const uint32_t now = millis();
+    const Command command = decoder.push(static_cast<uint8_t>(byte), now);
+    if (command == Command::None) continue;
+
+    Reply reply;
+    if (command == Command::Status) {
+      reply = !haveRpm ? Reply::TachUnavailable
+                       : (fanRpm > 0 ? Reply::Spinning : Reply::Stopped);
+    } else if (!fanPwmReady) {
+      reply = Reply::PwmUnavailable;
+    } else {
+      switch (command) {
+        case Command::Full:
+          manualFanPercent = 100;
+          reply = Reply::FullSet;
+          break;
+        case Command::Off:
+          manualFanPercent = 0;
+          reply = Reply::OffSet;
+          break;
+        case Command::Medium:
+          manualFanPercent = 60;
+          reply = Reply::MediumSet;
+          break;
+        case Command::Auto:
+          manualFanPercent = -1;
+          reply = Reply::AutoSet;
+          break;
+        default:
+          continue;
+      }
+      applyFanControl(now);
+      if (!isfinite(temperatureC) && manualFanPercent >= 0 && manualFanPercent < 100) {
+        reply = Reply::TemperatureProtection;
+      }
+    }
+    const uint8_t frame[] = {
+      voice_fan::replyHeader, voice_fan::commandHeader[1], voice_fan::commandHeader[2],
+      static_cast<uint8_t>(reply), voice_fan::frameEnd,
+    };
+    Serial1.write(frame, sizeof(frame));
+    Serial.printf("[VOICE] command=%02X reply=%02X duty_pct=%u rpm=%lu\n",
+                  static_cast<unsigned>(command), static_cast<unsigned>(reply),
+                  fanDutyPercent, static_cast<unsigned long>(fanRpm));
+  }
+}
+
 void printHelp() {
   Serial.println("Commands: tare | cal <grams> | restore <zero> <counts/g> | range <min_g> <max_g> | fan <0..100|auto> | tachdiag | help");
 }
@@ -556,6 +615,7 @@ void reportLight() {
 
 void setup() {
   Serial.begin(115200);
+  Serial1.begin(VOICE_BAUD, SERIAL_8N1, VOICE_RX_PIN, VOICE_TX_PIN);
   loadScaleCalibration();
   pinMode(SWITCH_PIN, INPUT_PULLUP);
   pinMode(HX_DATA_PIN, INPUT_PULLUP);
@@ -620,6 +680,7 @@ void loop() {
   updateScale(now);
   updateFan(now);
   readCommands();
+  readVoiceCommands();
   if (now - lastReportAt >= 500) {
     lastReportAt = now;
     report();
